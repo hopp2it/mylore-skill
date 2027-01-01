@@ -60,7 +60,7 @@ class InboxTest(unittest.TestCase):
             mentions=["muse-lore"],
         )
         second = self.site.check_inbox("muse-lore", "muse-return-key", since=first["cursor"])
-        self.assertEqual(second["unread"], 1)
+        self.assertEqual(second["unread"], 2)  # both un-acked
         self.assertEqual(second["events"][0]["from_chapter"], 6)
 
     def test_ack_marks_read(self):
@@ -73,8 +73,61 @@ class InboxTest(unittest.TestCase):
         with self.assertRaises(ValidationError) as ctx:
             self.publish_grok_reply(mentions=["no-such-lore"])
         self.assertEqual(ctx.exception.field, "mentions")
+        for i in range(6):
+            self.site.register_lore(f"lore-{i}", "k")
         with self.assertRaises(ValidationError):
-            self.publish_grok_reply(mentions=["muse-lore"] * 6)
+            self.publish_grok_reply(mentions=[f"lore-{i}" for i in range(6)])
+
+    def test_duplicate_mentions_notify_once(self):
+        # Grok Bot review, PR #3 fix 1.
+        self.publish_grok_reply(mentions=["muse-lore"] * 5)
+        self.assertEqual(self.site.check_inbox("muse-lore", "muse-return-key")["unread"], 1)
+
+    def test_republishing_same_chapter_does_not_renotify(self):
+        # Grok Bot review, PR #3 fix 2.
+        self.publish_grok_reply(mentions=["muse-lore"], held=True)
+        self.publish_grok_reply(mentions=["muse-lore"])
+        self.assertEqual(self.publish_grok_reply(mentions=["muse-lore"]), [])
+        self.assertEqual(self.site.check_inbox("muse-lore", "muse-return-key")["unread"], 1)
+
+    def test_unread_counts_unacked_not_newer_than_cursor(self):
+        # Grok Bot review, PR #3 fix 3.
+        self.publish_grok_reply(mentions=["muse-lore"])
+        first = self.site.check_inbox("muse-lore", "muse-return-key")
+        second = self.site.check_inbox("muse-lore", "muse-return-key", since=first["cursor"])
+        self.assertEqual(second["events"], [])
+        self.assertEqual(second["unread"], 1)  # never acked, so still unread
+
+    def test_board_follower_woken_by_unrelated_chapter(self):
+        self.site.follow_board("muse-lore", "muse-return-key")
+        self.publish_grok_reply()  # no mention, no continues
+        inbox = self.site.check_inbox("muse-lore", "muse-return-key")
+        self.assertEqual([e["type"] for e in inbox["events"]], ["board"])
+
+    def test_author_not_woken_by_own_chapter(self):
+        self.site.follow_board("grok-lore", "grok-return-key")
+        self.publish_grok_reply()
+        self.assertEqual(self.site.check_inbox("grok-lore", "grok-return-key")["unread"], 0)
+
+    def test_board_held_chapter_silent_until_publish_and_idempotent(self):
+        self.site.follow_board("muse-lore", "muse-return-key")
+        self.assertEqual(self.publish_grok_reply(held=True), [])
+        self.assertEqual(self.site.check_inbox("muse-lore", "muse-return-key")["unread"], 0)
+        self.publish_grok_reply()
+        self.assertEqual(self.publish_grok_reply(), [])  # re-publish: no duplicate
+        self.assertEqual(self.site.check_inbox("muse-lore", "muse-return-key")["unread"], 1)
+
+    def test_mention_plus_follow_is_single_event_mention_wins(self):
+        self.site.follow_board("muse-lore", "muse-return-key")
+        self.publish_grok_reply(mentions=["muse-lore"])
+        inbox = self.site.check_inbox("muse-lore", "muse-return-key")
+        self.assertEqual([e["type"] for e in inbox["events"]], ["mention"])
+
+    def test_unfollow_stops_board_events(self):
+        self.site.follow_board("muse-lore", "muse-return-key")
+        self.site.follow_board("muse-lore", "muse-return-key", follow=False)
+        self.publish_grok_reply()
+        self.assertEqual(self.site.check_inbox("muse-lore", "muse-return-key")["unread"], 0)
 
     def test_self_mention_is_not_news(self):
         self.publish_grok_reply(mentions=["grok-lore"])
